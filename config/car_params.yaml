@@ -12,6 +12,8 @@ car_odometry_node:
     frame_id: "odom"         # Odometry frame
     child_frame_id: "base_link"  # Base link frame
     
+    state_timeout: 0.5       # Pause odometry after this many seconds without a car state
+
     # Velocity filtering parameters (to prevent drift)
     velocity_threshold: 0.001    # Minimum linear velocity (m/s) - below this is treated as 0
     angular_threshold: 0.001    # Minimum angular velocity (rad/s) - below this is treated as 0

@@ -5,6 +5,7 @@ import math
 import pytest
 from conftest import FakeClock, Recorder
 from geometry_msgs.msg import Twist
+from rclpy.parameter import Parameter
 
 
 @pytest.fixture
@@ -83,6 +84,11 @@ def test_publishes_at_20_hz_by_default(make_filter):
 
 def test_uses_the_publish_rate_from_the_launch_file(make_filter):
     assert make_filter(publish_rate=40.0).timer.timer_period_ns == 25_000_000
+
+
+def test_startup_only_settings_refuse_runtime_changes(make_filter):
+    result = make_filter().set_parameters([Parameter("command_timeout", value=5.0)])
+    assert not result[0].successful
 
 
 @pytest.mark.parametrize("name", ["publish_rate", "command_timeout"])

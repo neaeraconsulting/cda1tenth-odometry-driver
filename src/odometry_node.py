@@ -2,14 +2,54 @@
 
 import rclpy
 from rclpy.node import Node
-from rcl_interfaces.msg import SetParametersResult
+from rcl_interfaces.msg import ParameterDescriptor, SetParametersResult
 from car_state_msg.msg import CarState
 from nav_msgs.msg import Odometry
 from geometry_msgs.msg import Twist, TransformStamped
 from car_config_msg.msg import CarConfig
 from tf2_ros import TransformBroadcaster
 import math
+import signal
+from rclpy.clock import Clock, ClockType
+from rclpy.executors import ExternalShutdownException
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
+
+
+def _positive(value):
+    return math.isfinite(value) and value > 0
+
+
+def _not_negative(value):
+    return math.isfinite(value) and value >= 0
+
+
+# What each parameter accepts. These values are also sent to the car.
+PARAMETER_LIMITS = {
+    "wheel_radius": (_positive, "greater than 0"),
+    "wheelbase": (_positive, "greater than 0"),
+    "track_width": (_not_negative, "0 or more"),
+    "publish_rate": (_positive, "greater than 0"),
+    "state_timeout": (_positive, "greater than 0"),
+    "velocity_threshold": (_not_negative, "0 or more"),
+    "angular_threshold": (_not_negative, "0 or more"),
+    "encoder_offset": (lambda value: abs(value) <= 360, "between -360 and 360"),
+    "max_steering_angle": (_not_negative, "0 or more"),
+    "max_rpm": (_not_negative, "0 or more"),
+    "debug_log_frequency": (_not_negative, "0 or more"),
+}
+
+# Diagonal entries of the 6x6 covariance matrices
+POSITION_COVARIANCE = {"xx": 0, "yy": 7, "zz": 14, "roll": 21, "pitch": 28, "yaw": 35}
+VELOCITY_COVARIANCE = {"vx": 0, "vy": 7, "vz": 14, "wx": 21, "wy": 28, "wz": 35}
+
+
+def parameter_error(name, value):
+    """Return why a value cannot be used, or None if it can."""
+    if name in PARAMETER_LIMITS:
+        is_valid, requirement = PARAMETER_LIMITS[name]
+        if not is_valid(value):
+            return f"{name} must be {requirement}, got {value}"
+    return None
 
 
 class CarOdometryNode(Node):
@@ -23,6 +63,9 @@ class CarOdometryNode(Node):
         self.declare_parameter("publish_rate", 50.0)
         self.declare_parameter("frame_id", "odom")
         self.declare_parameter("child_frame_id", "base_link")
+
+        # Stop publishing when no car state has arrived for this long (seconds)
+        self.declare_parameter("state_timeout", 0.5)
 
         # Velocity filtering parameters
         self.declare_parameter("velocity_threshold", 0.001)  # 1 mm/s
@@ -40,6 +83,11 @@ class CarOdometryNode(Node):
         # Debug parameters
         self.declare_parameter("debug_log_frequency", 50)  # Log every Nth message
 
+        for name in PARAMETER_LIMITS:
+            error = parameter_error(name, self.get_parameter(name).value)
+            if error:
+                raise ValueError(error)
+
         # Get parameters
         self.wheel_radius = self.get_parameter("wheel_radius").value
         self.wheelbase = self.get_parameter("wheelbase").value
@@ -47,6 +95,7 @@ class CarOdometryNode(Node):
         self.publish_rate = self.get_parameter("publish_rate").value
         self.frame_id = self.get_parameter("frame_id").value
         self.child_frame_id = self.get_parameter("child_frame_id").value
+        self.state_timeout = self.get_parameter("state_timeout").value
 
         # Velocity filtering parameters
         self.velocity_threshold = self.get_parameter("velocity_threshold").value
@@ -59,6 +108,7 @@ class CarOdometryNode(Node):
 
         # Debug parameters
         self.debug_log_frequency = self.get_parameter("debug_log_frequency").value
+        self.debug_counter = 0
 
         # Initialize odometry state
         self.x = 0.0
@@ -66,9 +116,11 @@ class CarOdometryNode(Node):
         self.theta = 0.0
         self.last_time = self.get_clock().now()
 
-        # Latest sensor data
+        # Latest sensor data (None means there is no current data). A steady clock
+        # keeps the timeout working when the system time is adjusted.
+        self.steady_clock = Clock(clock_type=ClockType.STEADY_TIME)
         self.latest_car_state = None
-        self.car_state_received = False
+        self.latest_car_state_time = None
 
         # Create QoS profile for reliable communication
         qos_profile = QoSProfile(
@@ -118,124 +170,68 @@ class CarOdometryNode(Node):
 
     def parameter_change_callback(self, params):
         """Handle parameter changes at runtime."""
+        # Check everything first, so a rejected request changes nothing.
         for param in params:
-            param_name = param.name
-            param_value = param.value
+            error = parameter_error(param.name, param.value)
+            if error:
+                self.get_logger().error(error)
+                return SetParametersResult(successful=False, reason=error)
 
-            try:
-                # Update cached parameter values
-                if param_name == "wheel_radius":
-                    self.wheel_radius = float(param_value)
-                    self.get_logger().info(
-                        f"Updated wheel_radius to {self.wheel_radius:.3f} m"
-                    )
-                elif param_name == "wheelbase":
-                    self.wheelbase = float(param_value)
-                    self.get_logger().info(
-                        f"Updated wheelbase to {self.wheelbase:.3f} m"
-                    )
-                elif param_name == "track_width":
-                    self.track_width = float(param_value)
-                    self.get_logger().info(
-                        f"Updated track_width to {self.track_width:.3f} m"
-                    )
-                elif param_name == "encoder_offset":
-                    self.encoder_offset = float(param_value)
-                    self.get_logger().info(
-                        f"Updated encoder_offset to {self.encoder_offset:.1f} deg"
-                    )
-                elif param_name == "max_steering_angle":
-                    self.max_steering_angle = float(param_value)
-                    self.get_logger().info(
-                        f"Updated max_steering_angle to {self.max_steering_angle:.1f} deg"
-                    )
-                elif param_name == "max_rpm":
-                    self.max_rpm = float(param_value)
-                    self.get_logger().info(f"Updated max_rpm to {self.max_rpm:.1f}")
-                elif param_name == "velocity_threshold":
-                    self.velocity_threshold = float(param_value)
-                    self.get_logger().info(
-                        f"Updated velocity_threshold to {self.velocity_threshold:.6f} m/s"
-                    )
-                elif param_name == "angular_threshold":
-                    self.angular_threshold = float(param_value)
-                    self.get_logger().info(
-                        f"Updated angular_threshold to {self.angular_threshold:.6f} rad/s"
-                    )
-                elif param_name == "publish_rate":
-                    old_rate = self.publish_rate
-                    new_rate = float(param_value)
-                    if new_rate <= 0:
-                        return SetParametersResult(
-                            successful=False,
-                            reason="publish_rate must be greater than 0",
-                        )
-                    self.publish_rate = new_rate
-                    # Update timer period if publish_rate changes
-                    timer_period = 1.0 / self.publish_rate
-                    self.timer.cancel()
-                    self.timer = self.create_timer(timer_period, self.publish_odometry)
-                    self.get_logger().info(
-                        f"Updated publish_rate from {old_rate:.1f} to {self.publish_rate:.1f} Hz"
-                    )
-                elif param_name == "frame_id":
-                    self.frame_id = str(param_value)
-                    self.odom_msg.header.frame_id = self.frame_id
-                    self.get_logger().info(f"Updated frame_id to {self.frame_id}")
-                elif param_name == "child_frame_id":
-                    self.child_frame_id = str(param_value)
-                    self.odom_msg.child_frame_id = self.child_frame_id
-                    self.get_logger().info(
-                        f"Updated child_frame_id to {self.child_frame_id}"
-                    )
-                elif param_name == "debug_log_frequency":
-                    self.debug_log_frequency = int(param_value)
-                    self.get_logger().info(
-                        f"Updated debug_log_frequency to {self.debug_log_frequency}"
-                    )
-                else:
-                    # Unknown parameter, reject it
-                    self.get_logger().warn(f"Unknown parameter: {param_name}")
-                    return SetParametersResult(
-                        successful=False, reason=f"Unknown parameter: {param_name}"
-                    )
-            except (ValueError, TypeError) as e:
-                self.get_logger().error(
-                    f"Invalid value for parameter {param_name}: {e}"
-                )
-                return SetParametersResult(
-                    successful=False, reason=f"Invalid value: {e}"
-                )
+        for param in params:
+            if param.name in PARAMETER_LIMITS or param.name in ("frame_id", "child_frame_id"):
+                setattr(self, param.name, param.value)
+                self.get_logger().info(f"Updated {param.name} to {param.value}")
 
-        # All parameters processed successfully
+            if param.name == "publish_rate":
+                self.destroy_timer(self.timer)
+                self.timer = self.create_timer(1.0 / param.value, self.publish_odometry)
+            elif param.name == "frame_id":
+                self.odom_msg.header.frame_id = param.value
+            elif param.name == "child_frame_id":
+                self.odom_msg.child_frame_id = param.value
+
         return SetParametersResult(successful=True)
 
     def car_state_callback(self, msg):
+        measurements = (msg.right_motor_rpm, msg.left_motor_rpm, msg.gyro_z)
+        if not all(math.isfinite(value) for value in measurements):
+            self.get_logger().warn(
+                "Ignoring an invalid car state", throttle_duration_sec=1.0
+            )
+            return
+
+        if not self.has_current_car_state():
+            # Nothing was measured during the gap, so do not count it as travel.
+            self.last_time = self.get_clock().now()
         self.latest_car_state = msg
-        self.car_state_received = True
+        self.latest_car_state_time = self.steady_clock.now()
         # Publish odometry immediately when new data arrives
         self.publish_odometry()
 
-    def set_covariance_matrices(self):
-        # Position covariance (6x6 matrix)
-        # [xx, xy, xz, yx, yy, yz, zx, zy, zz]
-        self.odom_msg.pose.covariance[0] = 0.1  # xx
-        self.odom_msg.pose.covariance[7] = 0.1  # yy
-        self.odom_msg.pose.covariance[14] = 0.1  # zz
-        self.odom_msg.pose.covariance[21] = 0.1  # roll
-        self.odom_msg.pose.covariance[28] = 0.1  # pitch
-        self.odom_msg.pose.covariance[35] = 0.1  # yaw
+    def has_current_car_state(self):
+        if self.latest_car_state is None:
+            return False
+        age = (self.steady_clock.now() - self.latest_car_state_time).nanoseconds / 1e9
+        if age > self.state_timeout:
+            self.get_logger().warn(
+                f"No car state for {age:.1f} s, odometry is paused until it returns"
+            )
+            self.latest_car_state = None
+            return False
+        return True
 
-        # Velocity covariance (6x6 matrix)
-        self.odom_msg.twist.covariance[0] = 0.1  # vx
-        self.odom_msg.twist.covariance[7] = 0.1  # vy
-        self.odom_msg.twist.covariance[14] = 0.1  # vz
-        self.odom_msg.twist.covariance[21] = 0.1  # wx
-        self.odom_msg.twist.covariance[28] = 0.1  # wy
-        self.odom_msg.twist.covariance[35] = 0.1  # wz
+    def set_covariance_matrices(self):
+        for group, indices, matrix in (
+            ("position_covariance", POSITION_COVARIANCE, self.odom_msg.pose.covariance),
+            ("velocity_covariance", VELOCITY_COVARIANCE, self.odom_msg.twist.covariance),
+        ):
+            for axis, index in indices.items():
+                matrix[index] = self.declare_parameter(
+                    f"{group}.{axis}", 0.1, ParameterDescriptor(read_only=True)
+                ).value
 
     def publish_odometry(self):
-        if not self.car_state_received:
+        if not self.has_current_car_state():
             return  # Don't publish if we don't have sensor data
 
         current_time = self.get_clock().now()
@@ -313,12 +309,8 @@ class CarOdometryNode(Node):
         self.publish_transform(current_time)
 
         # Debug logging (frequency from parameter)
-        if hasattr(self, "debug_counter"):
-            self.debug_counter += 1
-        else:
-            self.debug_counter = 0
-
-        if self.debug_counter % self.debug_log_frequency == 0:
+        self.debug_counter += 1
+        if self.debug_log_frequency and self.debug_counter % self.debug_log_frequency == 0:
             self.get_logger().info(
                 f"Odometry: x={self.x:.3f}, y={self.y:.3f}, theta={self.theta:.3f}, "
                 f"vx={linear_velocity:.3f}, wz={angular_velocity:.3f}, dt={dt:.3f}, "
@@ -368,11 +360,13 @@ def main(args=None):
 
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
+        # Ctrl-C on ros2 launch arrives twice. Do not let the second interrupt cleanup.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         node.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
 
 
 if __name__ == "__main__":

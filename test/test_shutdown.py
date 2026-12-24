@@ -10,8 +10,16 @@ from conftest import ROOT
 
 
 @pytest.mark.parametrize("script", ["cmd_vel_filter.py", "odometry_node.py"])
-@pytest.mark.parametrize("stop_signal", [signal.SIGINT, signal.SIGTERM])
-def test_exits_cleanly(script, stop_signal):
+@pytest.mark.parametrize(
+    "stop_signals",
+    [
+        [signal.SIGINT],
+        [signal.SIGTERM],
+        # Ctrl-C on ros2 launch reaches the nodes from the terminal and from launch.
+        [signal.SIGINT, signal.SIGINT],
+    ],
+)
+def test_exits_cleanly(script, stop_signals):
     process = subprocess.Popen(
         [sys.executable, str(ROOT / "src" / script)],
         stdout=subprocess.PIPE,
@@ -19,7 +27,9 @@ def test_exits_cleanly(script, stop_signal):
         text=True,
     )
     time.sleep(2)
-    process.send_signal(stop_signal)
+    for stop_signal in stop_signals:
+        process.send_signal(stop_signal)
+        time.sleep(0.003)
     output, _ = process.communicate(timeout=10)
     assert "Traceback" not in output, output
     assert process.returncode == 0

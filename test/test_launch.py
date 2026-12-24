@@ -25,7 +25,8 @@ def launched_parameters(launch_file, **arguments):
             merged = {}
             for source in evaluate_parameters(context, entity._Node__parameters):
                 if isinstance(source, pathlib.Path):
-                    source = yaml.safe_load(source.read_text())["car_odometry_node"]["ros__parameters"]
+                    source = yaml.safe_load(source.read_text())["car_odometry_node"]
+                    source = source["ros__parameters"]
                 merged.update(source)
             nodes[entity._Node__node_executable] = merged
     return nodes
