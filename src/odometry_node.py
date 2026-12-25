@@ -411,6 +411,10 @@ def main(args=None):
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
+    except Exception:
+        # A signal can shut ROS down just before rclpy uses it, which raises RCLError.
+        if rclpy.ok():
+            raise
     finally:
         # Ctrl-C on ros2 launch arrives twice. Do not let the second interrupt cleanup.
         signal.signal(signal.SIGINT, signal.SIG_IGN)
