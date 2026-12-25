@@ -4,6 +4,12 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
+
+
+def number(argument):
+    """Read a launch argument as a float, so whole numbers like 50 work too."""
+    return ParameterValue(LaunchConfiguration(argument), value_type=float)
 
 
 def generate_launch_description():
@@ -14,6 +20,11 @@ def generate_launch_description():
                 "publish_rate",
                 default_value="20.0",
                 description="CmdVel filter publish rate in Hz",
+            ),
+            DeclareLaunchArgument(
+                "command_timeout",
+                default_value="0.5",
+                description="Stop the car after this many seconds without a cmd_vel",
             ),
             DeclareLaunchArgument(
                 "input_topic",
@@ -33,7 +44,8 @@ def generate_launch_description():
                 output="screen",
                 parameters=[
                     {
-                        "publish_rate": LaunchConfiguration("publish_rate"),
+                        "publish_rate": number("publish_rate"),
+                        "command_timeout": number("command_timeout"),
                     }
                 ],
                 remappings=[
