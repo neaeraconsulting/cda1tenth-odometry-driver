@@ -32,11 +32,19 @@ PARAMETER_LIMITS = {
     "state_timeout": (_positive, "greater than 0"),
     "velocity_threshold": (_not_negative, "0 or more"),
     "angular_threshold": (_not_negative, "0 or more"),
+    "gyro_offset_limit": (_not_negative, "0 or more"),
     "encoder_offset": (lambda value: abs(value) <= 360, "between -360 and 360"),
     "max_steering_angle": (_not_negative, "0 or more"),
     "max_rpm": (_not_negative, "0 or more"),
     "debug_log_frequency": (_not_negative, "0 or more"),
 }
+
+# Wheels slower than this count as stopped. The firmware measures RPM from encoder
+# ticks, and one tick between readings already shows as about 0.7 RPM.
+STOPPED_RPM = 1.5
+
+# Average the gyro over this long to learn its offset (seconds)
+GYRO_OFFSET_WINDOW = 1.0
 
 # Diagonal entries of the 6x6 covariance matrices
 POSITION_COVARIANCE = {"xx": 0, "yy": 7, "zz": 14, "roll": 21, "pitch": 28, "yaw": 35}
@@ -71,6 +79,10 @@ class CarOdometryNode(Node):
         self.declare_parameter("velocity_threshold", 0.001)  # 1 mm/s
         self.declare_parameter("angular_threshold", 0.001)  # ~0.06 degrees/s
 
+        # A gyro reads a small rate even at rest. While the wheels are stopped, readings
+        # below this (rad/s) are treated as that offset. 0 turns the correction off.
+        self.declare_parameter("gyro_offset_limit", 0.06)
+
         # Control parameters
         self.declare_parameter(
             "encoder_offset", 187.5
@@ -100,6 +112,8 @@ class CarOdometryNode(Node):
         # Velocity filtering parameters
         self.velocity_threshold = self.get_parameter("velocity_threshold").value
         self.angular_threshold = self.get_parameter("angular_threshold").value
+        self.gyro_offset_limit = self.get_parameter("gyro_offset_limit").value
+        self.reset_gyro_offset()
 
         # Control parameters
         self.encoder_offset = self.get_parameter("encoder_offset").value
@@ -185,6 +199,8 @@ class CarOdometryNode(Node):
             if param.name == "publish_rate":
                 self.destroy_timer(self.timer)
                 self.timer = self.create_timer(1.0 / param.value, self.publish_odometry)
+            elif param.name == "gyro_offset_limit":
+                self.reset_gyro_offset()
             elif param.name == "frame_id":
                 self.odom_msg.header.frame_id = param.value
             elif param.name == "child_frame_id":
@@ -203,10 +219,40 @@ class CarOdometryNode(Node):
         if not self.has_current_car_state():
             # Nothing was measured during the gap, so do not count it as travel.
             self.last_time = self.get_clock().now()
+            self.parked_readings = []
         self.latest_car_state = msg
         self.latest_car_state_time = self.steady_clock.now()
+        self.learn_gyro_offset(msg)
         # Publish odometry immediately when new data arrives
         self.publish_odometry()
+
+    def reset_gyro_offset(self):
+        self.gyro_offset = 0.0
+        self.parked_readings = []
+        self.parked_since = None
+
+    def is_parked(self, msg):
+        """Return whether the wheels are stopped and nothing is turning the car."""
+        return (
+            abs(msg.right_motor_rpm) < STOPPED_RPM
+            and abs(msg.left_motor_rpm) < STOPPED_RPM
+            and abs(msg.gyro_z) < self.gyro_offset_limit
+        )
+
+    def learn_gyro_offset(self, msg):
+        """Average the gyro while parked. Repeats, because the offset changes slowly."""
+        if not self.is_parked(msg):
+            self.parked_readings = []
+            return
+
+        if not self.parked_readings:
+            self.parked_since = self.latest_car_state_time
+        self.parked_readings.append(msg.gyro_z)
+
+        parked_for = (self.latest_car_state_time - self.parked_since).nanoseconds / 1e9
+        if parked_for >= GYRO_OFFSET_WINDOW:
+            self.gyro_offset = sum(self.parked_readings) / len(self.parked_readings)
+            self.parked_readings = []
 
     def has_current_car_state(self):
         if self.latest_car_state is None:
@@ -253,7 +299,10 @@ class CarOdometryNode(Node):
         linear_velocity = (right_velocity + left_velocity) / 2.0
 
         # Use IMU for angular velocity (more accurate than wheel difference)
-        angular_velocity = self.latest_car_state.gyro_z
+        if self.is_parked(self.latest_car_state):
+            angular_velocity = 0.0
+        else:
+            angular_velocity = self.latest_car_state.gyro_z - self.gyro_offset
 
         # Apply velocity thresholds to prevent drift (from parameters)
         if abs(linear_velocity) < self.velocity_threshold:
