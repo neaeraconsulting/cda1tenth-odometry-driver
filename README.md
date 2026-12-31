@@ -21,14 +21,25 @@ sudo apt install ros-humble-ament-cmake-python
 
 ### Build
 
+Run these from your workspace root, with this repository cloned into `src/`.
+
 ```bash
-# Build message dependencies first
-colcon build --packages-select car_state_msg car_config_msg
+# Build message dependencies first. colcon does not look for packages inside
+# another package, so point it at extra_packages.
+colcon build --base-paths src/cda1tenth-odometry-driver/extra_packages
 source install/setup.bash
 
 # Build this package
 colcon build --packages-select car_odometry
 source install/setup.bash
+```
+
+### Test
+
+```bash
+colcon build --packages-select car_odometry --cmake-args -DBUILD_TESTING=ON
+source install/setup.bash
+cd src/cda1tenth-odometry-driver && python3 -m pytest test
 ```
 
 ## Usage
@@ -52,7 +63,8 @@ ros2 launch car_odometry cmd_vel_filter.launch.py
 ### Run nodes directly
 
 ```bash
-ros2 run car_odometry odometry_node.py
+# Without a launch file the odometry node needs these remappings to reach the car
+ros2 run car_odometry odometry_node.py --ros-args -r car_state:=/car/car_state -r car_config:=/car/config
 ros2 run car_odometry cmd_vel_filter.py
 ```
 
@@ -71,7 +83,17 @@ ros2 run car_odometry cmd_vel_filter.py
 - `/cmd_vel_filtered` (geometry_msgs/Twist): Filtered velocity commands at 20 Hz
 - TF: `odom` → `base_link`
 
+## Stopping and Missing Data
+
+- **No commands**: `cmd_vel_filter` repeats the latest `/cmd_vel` until none has arrived for `command_timeout` seconds, then publishes zero so the car stops. Whatever drives the car must publish at least that often. With `teleop_twist_keyboard`, hold the key down.
+- **Invalid commands**: a NaN or infinite command stops the car.
+- **No car state**: `odometry_node` stops publishing odometry and TF after `state_timeout` seconds without a car state, and continues from the same position when data returns. Movement during the gap is not measured.
+
 ## Parameters
+
+The launch files read `config/car_params.yaml`. Put per-car calibration such as `encoder_offset` there, and rebuild. Launch arguments override the file, for example `encoder_offset:=190.5`.
+
+Values that cannot work, such as a zero `wheel_radius` or a negative `max_rpm`, are rejected.
 
 ### odometry_node
 
@@ -88,12 +110,17 @@ ros2 run car_odometry cmd_vel_filter.py
 | `publish_rate` | double | 50.0 | Odometry publishing rate (Hz) |
 | `frame_id` | string | "odom" | Odometry frame ID |
 | `child_frame_id` | string | "base_link" | Base link frame ID |
+| `state_timeout` | double | 0.5 | Pause odometry after this long without a car state (s) |
+| `debug_log_frequency` | int | 50 | Log every Nth odometry message, 0 to disable |
+| `position_covariance.*` | double | 0.1 | Variances `xx`, `yy`, `zz`, `roll`, `pitch`, `yaw` (startup only) |
+| `velocity_covariance.*` | double | 0.1 | Variances `vx`, `vy`, `vz`, `wx`, `wy`, `wz` (startup only) |
 
 ### cmd_vel_filter
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `publish_rate_hz` | double | 20.0 | Publishing rate (Hz) |
+| `publish_rate` | double | 20.0 | Publishing rate (Hz, startup only) |
+| `command_timeout` | double | 0.5 | Stop the car after this long without a command (s, startup only) |
 
 ## License
 
