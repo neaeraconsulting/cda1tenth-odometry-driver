@@ -89,6 +89,15 @@ ros2 run car_odometry cmd_vel_filter.py
 - **Invalid commands**: a NaN or infinite command stops the car.
 - **No car state**: `odometry_node` stops publishing odometry and TF after `state_timeout` seconds without a car state, and continues from the same position when data returns. Movement during the gap is not measured.
 
+## Heading and Gyro Offset
+
+A gyro reads a small rate even at rest, typically up to about 1°/s on this sensor. `odometry_node` corrects for it:
+
+- **While parked** (wheels stopped and the gyro below `gyro_offset_limit`), the heading is held and the offset is measured again every second.
+- **While moving**, the last measured offset is subtracted. Leave the car still for a second or two after starting the node, so there is a measurement before the first drive.
+
+Turning a parked car by hand is still measured, unless it is slower than `gyro_offset_limit` (about 3.4°/s). If the heading drifts while parked, compare `gyro_z` in `/car/car_state` with the limit: an offset above it is not corrected.
+
 ## Parameters
 
 The launch files read `config/car_params.yaml`. Put per-car calibration such as `encoder_offset` there, and rebuild. Launch arguments override the file, for example `encoder_offset:=190.5`.
@@ -107,6 +116,7 @@ Values that cannot work, such as a zero `wheel_radius` or a negative `max_rpm`, 
 | `max_rpm` | double | 300.0 | Maximum motor RPM |
 | `velocity_threshold` | double | 0.001 | Minimum linear velocity (m/s) |
 | `angular_threshold` | double | 0.001 | Minimum angular velocity (rad/s) |
+| `gyro_offset_limit` | double | 0.06 | Largest gyro reading treated as offset while the wheels are stopped (rad/s), 0 to disable |
 | `publish_rate` | double | 50.0 | Odometry publishing rate (Hz) |
 | `frame_id` | string | "odom" | Odometry frame ID |
 | `child_frame_id` | string | "base_link" | Base link frame ID |

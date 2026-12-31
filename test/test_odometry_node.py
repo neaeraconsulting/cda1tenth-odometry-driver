@@ -3,66 +3,13 @@
 import math
 
 import pytest
-from car_state_msg.msg import CarState
-from conftest import FakeClock, Recorder
-from rclpy.parameter import Parameter
-
-SPEED = 0.3
-SPEED_RPM = SPEED / (2 * math.pi * 0.0325) * 60
-
-
-@pytest.fixture
-def make_node(ros):
-    nodes = []
-
-    def make(**parameters):
-        from odometry_node import CarOdometryNode
-
-        ros(**parameters)
-        node = CarOdometryNode()
-        clock = FakeClock()
-        node.get_clock = lambda: clock
-        node.steady_clock = clock
-        node.clock = clock
-        node.last_time = clock.now()
-        node.odom_publisher = Recorder()
-        node.car_config_publisher = Recorder()
-        nodes.append(node)
-        return node
-
-    yield make
-    for node in nodes:
-        node.destroy_node()
-
-
-def car_state(rpm=SPEED_RPM, gyro_z=0.0):
-    msg = CarState()
-    msg.right_motor_rpm = rpm
-    msg.left_motor_rpm = rpm
-    msg.gyro_z = gyro_z
-    return msg
-
-
-def drive(node, seconds, **state):
-    """Feed car states at 20 Hz while the 50 Hz timer runs, as on the car."""
-    for step in range(round(seconds * 100)):
-        node.clock.advance(0.01)
-        if step % 5 == 0:
-            node.car_state_callback(car_state(**state))
-        if step % 2 == 0:
-            node.publish_odometry()
+from conftest import SPEED, car_state, drive, set_parameters
 
 
 def lose_car_state(node, seconds):
     for _ in range(round(seconds * 50)):
         node.clock.advance(0.02)
         node.publish_odometry()
-
-
-def set_parameters(node, **parameters):
-    return node.set_parameters_atomically(
-        [Parameter(name, value=value) for name, value in parameters.items()]
-    )
 
 
 # Existing behaviour
